@@ -1,0 +1,6 @@
+# Example input file — one paper title per line.
+# Lines starting with # are ignored.
+
+Attention Is All You Need
+BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding
+ReAct: Synergizing Reasoning and Acting in Language Models

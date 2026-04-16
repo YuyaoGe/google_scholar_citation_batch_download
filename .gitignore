@@ -1,0 +1,44 @@
+# ── API keys & secrets ──────────────────────────────────────
+.env
+*.key
+*.pem
+secrets.json
+config.local.*
+
+# ── User data / personal input files ────────────────────────
+# Keep example/ tracked; ignore any real input/output at root
+input/
+output/
+*.bib
+!example/*.bib
+
+# Ignore personal input files at project root only (not in example/)
+/titles.txt
+/papers.json
+
+# ── Python ───────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+pip-wheel-metadata/
+
+# ── Virtual environments ──────────────────────────────────────
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# ── IDE / OS ──────────────────────────────────────────────────
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+Thumbs.db
