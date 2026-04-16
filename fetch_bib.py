@@ -1,28 +1,52 @@
 #!/usr/bin/env python3
 """
-fetch_bib.py — Batch-fetch BibTeX for academic papers by title
-               via the SerpAPI Google Scholar API.
+fetch_bib.py — Batch-fetch BibTeX for academic papers by title.
 
-How it works
-------------
-1. Search Google Scholar with the exact quoted title.
-2. Find the result whose title matches EXACTLY (after normalization).
-3. Collect all known versions via cluster_id; pick the best source:
-     formal publication > OpenReview > arXiv > other
-4. Call the google_scholar_cite engine to get structured citation data
-   (APA / MLA / ISO 690 text — returned inline in JSON, no download needed).
-5. Parse the APA string to extract authors, year, and venue; construct BibTeX.
-6. Embed the abstract snippet as BibTeX comments.
-7. Save to  reference_<CST-timestamp>.bib  (UTC+8 / China Standard Time).
+Backend (no paid API key required):
+  1. dblp           — CS/AI papers; returns **native** BibTeX directly from
+                      https://dblp.org/rec/{key}.bib
+  2. Semantic Scholar — broader coverage; structured metadata with full author
+                      names, DOI, arXiv ID, and abstract.
+                      If S2 returns a DBLP key, native dblp BibTeX is fetched
+                      automatically. Otherwise BibTeX is constructed from S2 data.
+
+Lookup flow per paper
+---------------------
+  Step 1  Search Semantic Scholar (exact title match).
+            → gets: authors, year, venue, abstract, externalIds
+  Step 2a If externalIds contains a DBLP key
+            → download native dblp BibTeX (full author names, proper venue)
+  Step 2b No DBLP key from S2 → try direct dblp title search
+            → if found, download native dblp BibTeX
+  Step 2c Neither dblp source → construct BibTeX from S2 structured data
+  Step 3  NOT FOUND if S2 and dblp both return no exact match.
+
+Source labels
+-------------
+  dblp      — native BibTeX from dblp.org (highest quality)
+  formal    — constructed from S2 with a recognised conference/journal venue
+  openreview — constructed from S2, venue is OpenReview
+  arxiv     — constructed from S2, only an arXiv ID available
+  other     — constructed from S2, venue unknown
+
+Rate limits (no API key)
+------------------------
+  Semantic Scholar : ~100 req / 5 min  → use --delay 3 (default) or get a free key
+  dblp             : no enforced limit for reasonable use
+
+API keys (optional, both free)
+-------------------------------
+  S2_API_KEY  → https://www.semanticscholar.org/product/api#api-key-form
+                Raises limit to 1000 req/min.  Set in .env or environment.
 
 Quick start
 -----------
   pip install -r requirements.txt
-  cp .env.example .env      # fill in your SERPAPI_KEY
+  cp .env.example .env      # optionally add S2_API_KEY
   python fetch_bib.py example/titles.txt
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 import argparse
 import json
@@ -46,22 +70,20 @@ except ImportError:
 # Configuration
 # ──────────────────────────────────────────────────────────────────
 
-SERPAPI_KEY: str = os.environ.get("SERPAPI_KEY", "")
-BASE_URL = "https://serpapi.com/search"
+S2_API_KEY: str = os.environ.get("S2_API_KEY", "")
 CST = timezone(timedelta(hours=8))
 
-FORMAL_DOMAINS = [
-    "proceedings.mlr.press", "proceedings.neurips.cc", "papers.nips.cc",
-    "dl.acm.org", "ieeexplore.ieee.org", "aclanthology.org",
-    "ojs.aaai.org", "ijcai.org/proceedings", "openaccess.thecvf.com",
-    "ecva.net", "jmlr.org", "jair.org", "transacl.org",
-    "direct.mit.edu", "mitpressjournals.org", "nature.com",
-    "sciencedirect.com", "link.springer.com", "onlinelibrary.wiley.com",
-    "tandfonline.com", "pubs.acs.org", "rlj.metadynamics.ai",
-]
+DBLP_SEARCH = "https://dblp.org/search/publ/api"
+DBLP_BIB    = "https://dblp.org/rec/{key}.bib"
+S2_SEARCH   = "https://api.semanticscholar.org/graph/v1/paper/search"
+S2_LOOKUP   = "https://api.semanticscholar.org/graph/v1/paper/{id}"
+S2_FIELDS   = (
+    "title,authors,year,venue,externalIds,"
+    "publicationVenue,journal,abstract,publicationTypes"
+)
 
 FORMAL_VENUE_KW = [
-    "proceedings", "journal", "conference", "workshop", "transactions",
+    "proceedings", "conference", "workshop", "transactions", "journal",
     "neurips", "nips", "icml", "iclr", "aaai", "ijcai",
     "acl", "emnlp", "naacl", "coling", "eacl",
     "cvpr", "iccv", "eccv", "bmvc",
@@ -69,30 +91,13 @@ FORMAL_VENUE_KW = [
     "ieee", "acm",
 ]
 
-SOURCE_PRIORITY = {"formal": 0, "openreview": 1, "arxiv": 2, "other": 3}
-
 
 # ──────────────────────────────────────────────────────────────────
-# Utility
+# Helpers
 # ──────────────────────────────────────────────────────────────────
-
-def classify_source(link: str, pub_info: Optional[dict]) -> str:
-    link = (link or "").lower()
-    if "arxiv.org" in link:
-        return "arxiv"
-    if "openreview.net" in link:
-        return "openreview"
-    for d in FORMAL_DOMAINS:
-        if d in link:
-            return "formal"
-    summary = ((pub_info or {}).get("summary") or "").lower()
-    for kw in FORMAL_VENUE_KW:
-        if kw in summary:
-            return "formal"
-    return "other"
-
 
 def normalize_title(t: str) -> str:
+    """Lowercase, strip punctuation, collapse whitespace."""
     t = t.lower()
     t = re.sub(r"[^\w\s]", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
@@ -100,7 +105,6 @@ def normalize_title(t: str) -> str:
 
 
 def wrap_comment(text: str, width: int = 78) -> str:
-    """Wrap text as BibTeX comment lines (prefixed with '% ')."""
     lines = textwrap.wrap(text, width - 3)
     return "\n".join("% " + ln for ln in lines)
 
@@ -109,201 +113,191 @@ def cst_timestamp() -> str:
     return datetime.now(tz=CST).strftime("%Y%m%d_%H%M%S")
 
 
+def _replace_cite_key(bib: str, new_key: str) -> str:
+    """Replace the cite key in the first line of a BibTeX entry."""
+    return re.sub(r"(@\w+\s*\{)[^,]+,", rf"\g<1>{new_key},", bib, count=1)
+
+
 # ──────────────────────────────────────────────────────────────────
-# SerpAPI
+# dblp
 # ──────────────────────────────────────────────────────────────────
 
-def _call(params: dict) -> dict:
-    if not SERPAPI_KEY:
-        raise RuntimeError(
-            "SERPAPI_KEY not set.\n"
-            "  cp .env.example .env  # then fill in your key"
+def _dblp_search_key(title: str) -> Optional[str]:
+    """
+    Search dblp for an exact title match.
+    Returns the dblp record key (e.g. 'conf/iclr/YaoZYDSN023') or None.
+    """
+    try:
+        r = requests.get(
+            DBLP_SEARCH,
+            params={"q": f'"{title}"', "h": 5, "format": "json"},
+            timeout=15,
         )
-    r = requests.get(BASE_URL, params={**params, "api_key": SERPAPI_KEY}, timeout=30)
-    r.raise_for_status()
-    return r.json()
+        r.raise_for_status()
+    except requests.RequestException:
+        return None
+
+    target = normalize_title(title)
+    hits = r.json().get("result", {}).get("hits", {}).get("hit", [])
+    if not isinstance(hits, list):
+        hits = [hits]           # single hit comes as dict, not list
+
+    for hit in hits:
+        info = hit.get("info", {})
+        if normalize_title(info.get("title", "")) == target:
+            return info.get("key")
+    return None
 
 
-def _search(query: str, num: int = 10) -> list[dict]:
-    return _call({"engine": "google_scholar", "q": query, "num": num}).get(
-        "organic_results", []
-    )
+def _dblp_fetch_bib(dblp_key: str, key_hint: Optional[str] = None) -> Optional[str]:
+    """
+    Download native BibTeX from dblp.  param=1 gives a clean condensed format.
+    Returns the BibTeX string or None.
+    """
+    url = DBLP_BIB.format(key=dblp_key) + "?param=1"
+    try:
+        r = requests.get(url, timeout=15)
+        r.raise_for_status()
+    except requests.RequestException:
+        return None
 
+    bib = r.text.strip()
+    if not bib.startswith("@"):
+        return None
 
-def _versions(cluster_id: str) -> list[dict]:
-    return _call(
-        {"engine": "google_scholar", "cluster": cluster_id, "num": 20}
-    ).get("organic_results", [])
-
-
-def _cite(result_id: str) -> dict:
-    """Return the google_scholar_cite response (citations + links)."""
-    return _call({"engine": "google_scholar_cite", "q": result_id})
+    if key_hint:
+        bib = _replace_cite_key(bib, key_hint)
+    return bib
 
 
 # ──────────────────────────────────────────────────────────────────
-# APA → BibTeX parser
+# Semantic Scholar
 # ──────────────────────────────────────────────────────────────────
 
-def _parse_apa(apa: str, original_title: str) -> dict:
-    """
-    Extract structured fields from an APA citation string.
+def _s2_headers() -> dict:
+    h = {"User-Agent": f"gs_batch_download/{__version__}"}
+    if S2_API_KEY:
+        h["x-api-key"] = S2_API_KEY
+    return h
 
-    Returns a dict with keys:
-      authors, year, venue, entry_type, volume, pages, number, arxiv_id, doi
-    """
-    result = {
-        "authors": "", "year": "", "venue": "", "entry_type": "misc",
-        "volume": "", "pages": "", "number": "", "arxiv_id": "", "doi": "",
-    }
 
-    # ── 1. Year ──────────────────────────────────────────────────
-    year_m = re.search(r"\((\d{4})(?:,\s*[A-Za-z]+(?:\s+\d+)?)?\)", apa)
-    if not year_m:
-        return result
-    result["year"] = year_m.group(1)
+def _s2_get(url: str, params: dict, retries: int = 3, backoff: float = 10.0) -> Optional[dict]:
+    """GET a Semantic Scholar endpoint with retry on 429."""
+    for attempt in range(retries):
+        try:
+            r = requests.get(url, params=params, headers=_s2_headers(), timeout=30)
+        except requests.RequestException:
+            return None
 
-    # ── 2. Authors (before year parenthesis) ─────────────────────
-    authors_raw = apa[: year_m.start()].strip().rstrip("., ")
-    result["authors"] = re.sub(r"\s*&\s*", " and ", authors_raw).strip()
+        if r.status_code == 429:
+            wait = backoff * (2 ** attempt)
+            print(f"\n         ↳ S2 rate-limited, waiting {wait:.0f}s …",
+                  file=sys.stderr, end="")
+            time.sleep(wait)
+            continue
+        if not r.ok:
+            return None
+        return r.json()
 
-    # ── 3. Content after "(Year)." ────────────────────────────────
-    rest = apa[year_m.end():].lstrip(" .)").strip()
+    return None          # all retries exhausted
 
-    # ── 4. Locate title end in 'rest' ────────────────────────────
-    # We know the original title; find where it ends in rest (case-insensitive).
-    # Use first 6 words as a safe anchor.
-    title_words = re.sub(r"[^\w\s]", " ", original_title).split()[:6]
-    anchor = r"\s+".join(re.escape(w) for w in title_words)
-    title_m = re.search(anchor, rest, re.IGNORECASE)
 
-    if title_m:
-        # Find end of title: the ". " that follows it
-        after_title_start = title_m.start() + len(re.sub(r"\s+", " ", original_title))
-        # Advance to next ". " boundary
-        period_m = re.search(r"\.\s+", rest[after_title_start:])
-        if period_m:
-            venue_raw = rest[after_title_start + period_m.end():].strip()
-        else:
-            venue_raw = ""
+def _s2_search(title: str) -> Optional[dict]:
+    """Search S2 and return the exact-matching paper dict, or None."""
+    data = _s2_get(S2_SEARCH, {"query": title, "fields": S2_FIELDS, "limit": 5})
+    if not data:
+        return None
+
+    target = normalize_title(title)
+    for p in data.get("data", []):
+        if normalize_title(p.get("title", "")) == target:
+            return p
+    return None
+
+
+def _s2_lookup_by_id(paper_id: str) -> Optional[dict]:
+    """Fetch a single S2 paper by its ID (S2 paperId or DBLP:... etc.)."""
+    url = S2_LOOKUP.format(id=requests.utils.quote(paper_id, safe=":/"))
+    return _s2_get(url, {"fields": S2_FIELDS})
+
+
+# ──────────────────────────────────────────────────────────────────
+# BibTeX construction from S2 data
+# ──────────────────────────────────────────────────────────────────
+
+def _classify_s2(paper: dict) -> str:
+    ext        = paper.get("externalIds") or {}
+    pub_types  = paper.get("publicationTypes") or []
+    venue      = (paper.get("venue") or "").lower()
+    pub_venue  = (paper.get("publicationVenue") or {})
+    venue_type = pub_venue.get("type", "").lower()
+
+    if ("JournalArticle" in pub_types or "Conference" in pub_types
+            or venue_type in ("conference", "journal")
+            or any(kw in venue for kw in FORMAL_VENUE_KW)):
+        return "formal"
+    if "openreview" in venue:
+        return "openreview"
+    if "ArXiv" in ext and not ext.get("DOI") and not ext.get("DBLP"):
+        return "arxiv"
+    return "other"
+
+
+def _s2_to_bibtex(paper: dict, original_title: str, key_hint: Optional[str]) -> str:
+    """Construct a BibTeX entry from Semantic Scholar paper metadata."""
+    authors   = paper.get("authors") or []
+    author_str = " and ".join(a.get("name", "") for a in authors)
+    year       = str(paper.get("year") or "")
+    ext        = paper.get("externalIds") or {}
+    pub_types  = paper.get("publicationTypes") or []
+    venue      = (paper.get("venue")
+                  or (paper.get("publicationVenue") or {}).get("name")
+                  or "")
+    journal    = paper.get("journal") or {}
+
+    # ── Entry type ────────────────────────────────────────────────
+    if "JournalArticle" in pub_types:
+        entry_type, venue_field = "article", "journal"
+    elif ("Conference" in pub_types
+          or any(kw in venue.lower() for kw in FORMAL_VENUE_KW)):
+        entry_type, venue_field = "inproceedings", "booktitle"
+    elif ext.get("ArXiv"):
+        entry_type, venue_field = "misc", "howpublished"
+        venue = f"arXiv preprint arXiv:{ext['ArXiv']}"
     else:
-        # Fallback: split on ". " and take the second part
-        parts = re.split(r"\.\s+", rest, maxsplit=1)
-        venue_raw = parts[1].strip() if len(parts) > 1 else ""
+        entry_type, venue_field = "misc", "howpublished"
 
-    # ── 5. Classify venue ─────────────────────────────────────────
-    venue_raw = venue_raw.rstrip(".")
-
-    # arXiv
-    arxiv_m = re.search(r"arXiv:(\d{4}\.\d{4,5})", venue_raw, re.IGNORECASE)
-    if arxiv_m or re.search(r"arXiv", venue_raw, re.IGNORECASE):
-        result["entry_type"] = "misc"
-        if arxiv_m:
-            result["arxiv_id"] = arxiv_m.group(1)
-        result["venue"] = venue_raw
-        return result
-
-    # Conference: starts with "In " (APA) or contains "proceedings/conference"
-    in_m = re.match(r"In\s+(.+)", venue_raw, re.IGNORECASE)
-    if in_m:
-        result["entry_type"] = "inproceedings"
-        result["venue"] = in_m.group(1).strip().rstrip(".")
-        return result
-    if re.search(r"proceedings|conference|symposium|workshop", venue_raw, re.I):
-        result["entry_type"] = "inproceedings"
-        result["venue"] = venue_raw
-        return result
-
-    # Journal: "Journal Name, vol(issue), pages"
-    journal_m = re.match(
-        r"(.+?),\s*(\d+)(?:\((\d+)\))?,?\s*([\d\-–]+)?", venue_raw
-    )
-    if journal_m:
-        result["entry_type"] = "article"
-        result["venue"] = journal_m.group(1).strip()
-        result["volume"] = journal_m.group(2) or ""
-        result["number"] = journal_m.group(3) or ""
-        result["pages"] = (journal_m.group(4) or "").replace("–", "--")
-        # DOI
-        doi_m = re.search(r"https?://doi\.org/(\S+)", venue_raw)
-        if doi_m:
-            result["doi"] = doi_m.group(1).rstrip(".")
-        return result
-
-    # Fallback
-    if venue_raw:
-        result["venue"] = venue_raw
-    return result
-
-
-def build_bibtex(
-    parsed: dict,
-    original_title: str,
-    key_hint: Optional[str] = None,
-) -> str:
-    """
-    Assemble a BibTeX entry string from parsed APA fields.
-    Double-braces the title to preserve capitalisation.
-    """
-    entry_type = parsed["entry_type"]
-    year = parsed["year"]
-    authors = parsed["authors"]
-    venue = parsed["venue"]
-
-    # Cite key
+    # ── Cite key ──────────────────────────────────────────────────
     if key_hint:
         key = key_hint
     else:
-        first_last = re.sub(r"[^\w]", "", authors.split(",")[0].strip().lower())
-        key = f"{first_last}{year}"
+        last = (authors[0].get("name", "unknown").split()[-1]
+                if authors else "unknown")
+        key = re.sub(r"[^\w]", "", last.lower()) + year
 
-    venue_field = {
-        "inproceedings": "booktitle",
-        "article":       "journal",
-    }.get(entry_type, "howpublished")
+    # ── Optional fields ───────────────────────────────────────────
+    volume = journal.get("volume", "")
+    pages  = (journal.get("pages") or "").replace("–", "--")
 
     lines = [f"@{entry_type}{{{key},"]
     lines.append(f"  title        = {{{{{original_title}}}}},")
-    if authors:
-        lines.append(f"  author       = {{{authors}}},")
+    if author_str:
+        lines.append(f"  author       = {{{author_str}}},")
     if year:
         lines.append(f"  year         = {{{year}}},")
     if venue:
         lines.append(f"  {venue_field:<12} = {{{venue}}},")
-    if parsed["volume"]:
-        lines.append(f"  volume       = {{{parsed['volume']}}},")
-    if parsed["number"]:
-        lines.append(f"  number       = {{{parsed['number']}}},")
-    if parsed["pages"]:
-        lines.append(f"  pages        = {{{parsed['pages']}}},")
-    if parsed["arxiv_id"]:
-        lines.append(f"  eprint       = {{{parsed['arxiv_id']}}},")
+    if volume:
+        lines.append(f"  volume       = {{{volume}}},")
+    if pages:
+        lines.append(f"  pages        = {{{pages}}},")
+    if ext.get("DOI"):
+        lines.append(f"  doi          = {{{ext['DOI']}}},")
+    if ext.get("ArXiv") and entry_type == "misc":
+        lines.append(f"  eprint       = {{{ext['ArXiv']}}},")
         lines.append( "  archivePrefix= {arXiv},")
-    if parsed["doi"]:
-        lines.append(f"  doi          = {{{parsed['doi']}}},")
     lines.append("}")
     return "\n".join(lines)
-
-
-def citations_to_bibtex(
-    cite_data: dict,
-    original_title: str,
-    key_hint: Optional[str] = None,
-) -> Optional[str]:
-    """
-    Given the google_scholar_cite JSON response, build a BibTeX string.
-    Tries APA first; falls back to minimal entry if parsing fails.
-    """
-    snippets = {c["title"]: c["snippet"] for c in cite_data.get("citations", [])}
-    apa = snippets.get("APA", "")
-    if not apa:
-        return None
-
-    parsed = _parse_apa(apa, original_title)
-    if not parsed.get("authors") and not parsed.get("year"):
-        return None
-
-    return build_bibtex(parsed, original_title, key_hint)
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -313,66 +307,42 @@ def citations_to_bibtex(
 def fetch_bib_for_title(
     title: str,
     key_hint: Optional[str] = None,
-    delay: float = 1.0,
+    delay: float = 3.0,
 ) -> tuple[Optional[str], Optional[str], str]:
     """
-    Returns ``(bibtex, abstract_snippet, source_type)``.
-    source_type: 'formal' | 'openreview' | 'arxiv' | 'other' | 'not_found'
+    Returns (bibtex_string, abstract_or_None, source_label).
+
+    source_label: 'dblp' | 'formal' | 'openreview' | 'arxiv' | 'other' | 'not_found'
     """
-    target_norm = normalize_title(title)
 
-    # 1. Search ───────────────────────────────────────────────────
-    results = _search(f'"{title}"', num=10)
+    # ── Step 1: Search Semantic Scholar ───────────────────────────
+    s2_paper = _s2_search(title)
     time.sleep(delay)
 
-    # 2. Exact-title match ────────────────────────────────────────
-    matched: Optional[dict] = None
-    for r in results:
-        if normalize_title(r.get("title", "")) == target_norm:
-            matched = r
-            break
-    if matched is None:
-        return None, None, "not_found"
+    # ── Step 2a: S2 returned a DBLP key → native dblp BibTeX ──────
+    if s2_paper:
+        dblp_key = (s2_paper.get("externalIds") or {}).get("DBLP")
+        if dblp_key:
+            bib = _dblp_fetch_bib(dblp_key, key_hint)
+            if bib:
+                return bib, s2_paper.get("abstract"), "dblp"
 
-    snippet: str = matched.get("snippet") or ""
+    # ── Step 2b: Direct dblp search ───────────────────────────────
+    dblp_key = _dblp_search_key(title)
+    time.sleep(1.0)           # dblp is more lenient; 1 s is enough
+    if dblp_key:
+        bib = _dblp_fetch_bib(dblp_key, key_hint)
+        if bib:
+            abstract = s2_paper.get("abstract") if s2_paper else None
+            return bib, abstract, "dblp"
 
-    # 3. All versions → pick best source ──────────────────────────
-    inline = matched.get("inline_links") or {}
-    cluster_id: Optional[str] = (inline.get("versions") or {}).get("cluster_id")
+    # ── Step 2c: Construct BibTeX from S2 data ────────────────────
+    if s2_paper:
+        bib    = _s2_to_bibtex(s2_paper, title, key_hint)
+        source = _classify_s2(s2_paper)
+        return bib, s2_paper.get("abstract"), source
 
-    candidates = [matched]
-    if cluster_id:
-        try:
-            candidates.extend(_versions(cluster_id))
-            time.sleep(delay)
-        except Exception:
-            pass
-
-    best: Optional[dict] = None
-    best_p = 999
-    for c in candidates:
-        p = SOURCE_PRIORITY[classify_source(c.get("link", ""), c.get("publication_info"))]
-        if p < best_p:
-            best_p, best = p, c
-
-    if best is None:
-        return None, None, "not_found"
-
-    source_label = ("formal", "openreview", "arxiv", "other")[best_p]
-
-    # 4. Cite API → parse APA → BibTeX ────────────────────────────
-    result_id = best.get("result_id")
-    if not result_id:
-        return None, None, "not_found"
-
-    cite_data = _cite(result_id)
-    time.sleep(delay)
-
-    bib = citations_to_bibtex(cite_data, title, key_hint)
-    if not bib:
-        return None, None, "not_found"
-
-    return bib, snippet or None, source_label
+    return None, None, "not_found"
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -381,9 +351,9 @@ def fetch_bib_for_title(
 
 def format_entry(
     bib: str,
-    snippet: Optional[str],
+    abstract: Optional[str],
     source: str,
-    key_hint: Optional[str] = None,
+    key_hint: Optional[str],
     no_comment: bool = False,
 ) -> str:
     parts: list[str] = []
@@ -393,8 +363,8 @@ def format_entry(
             header += f"  cite-key: {key_hint}"
         parts.append(header)
     parts.append(bib)
-    if snippet and not no_comment:
-        clean = re.sub(r"\s+", " ", snippet).strip()
+    if abstract and not no_comment:
+        clean = re.sub(r"\s+", " ", abstract).strip()
         parts.append(wrap_comment(f"abstract: {clean}"))
     return "\n".join(parts)
 
@@ -450,8 +420,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="fetch_bib",
         description=(
-            "Batch-fetch BibTeX from Google Scholar by exact paper title.\n"
-            "BibTeX is constructed from APA citation data (no direct download).\n"
+            "Batch-fetch BibTeX via dblp + Semantic Scholar (no paid API key).\n"
+            "Native dblp BibTeX is used whenever possible.\n"
             "Output: reference_<CST-timestamp>.bib"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -460,6 +430,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  python fetch_bib.py example/titles.txt\n"
             "  python fetch_bib.py --json-input example/papers.json\n"
             '  python fetch_bib.py "Attention Is All You Need"\n'
+            "\n"
+            "Set S2_API_KEY in .env for higher Semantic Scholar rate limits.\n"
+            "  Free key: https://www.semanticscholar.org/product/api\n"
         ),
     )
     p.add_argument("input", nargs="*",
@@ -468,8 +441,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help='JSON: [{"key": "...", "title": "..."}, ...]')
     p.add_argument("--output", "-o", metavar="FILE",
                    help="Output file (default: reference_<CST>.bib).")
-    p.add_argument("--delay", "-d", type=float, default=1.0, metavar="SEC",
-                   help="Pause between API calls in seconds (default: 1.0).")
+    p.add_argument("--delay", "-d", type=float, default=3.0, metavar="SEC",
+                   help=(
+                       "Pause between S2 calls in seconds "
+                       "(default: 3.0; use 1.0 if you have S2_API_KEY)."
+                   ))
     p.add_argument("--no-comment", action="store_true",
                    help="Suppress %% source/abstract comment lines.")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -479,18 +455,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = build_parser().parse_args()
 
-    if not SERPAPI_KEY:
-        sys.exit(
-            "Error: SERPAPI_KEY is not set.\n"
-            "  cp .env.example .env  # then paste your key\n"
-            "  — or —  export SERPAPI_KEY=your_key_here"
-        )
-
     entries = load_entries(args)
     if not entries:
         sys.exit("No titles provided.  Use -h for help.")
 
-    found:     list[tuple] = []   # (key, title, bib, source, snippet)
+    if S2_API_KEY:
+        print("S2 API key detected — using higher rate limits.", file=sys.stderr)
+
+    found:     list[tuple] = []   # (key, title, bib, source, abstract)
     not_found: list[tuple] = []   # (title, reason)
     total = len(entries)
 
@@ -498,31 +470,30 @@ def main() -> None:
         label = f"{title[:65]}…" if len(title) > 65 else title
         print(f"[{idx:>3}/{total}] {label}", file=sys.stderr, end="  ")
         sys.stderr.flush()
+
         try:
-            bib, snippet, status = fetch_bib_for_title(
+            bib, abstract, status = fetch_bib_for_title(
                 title, key_hint=key, delay=args.delay
             )
-        except requests.HTTPError as e:
-            bib, snippet, status = None, None, f"http_{e.response.status_code}"
         except Exception as e:
-            bib, snippet, status = None, None, "error"
+            bib, abstract, status = None, None, "error"
             print(f"\n         ↳ {e}", file=sys.stderr)
 
         if bib:
-            found.append((key, title, bib, status, snippet))
+            found.append((key, title, bib, status, abstract))
             print(f"→ {status.upper()}", file=sys.stderr)
         else:
             not_found.append((title, status))
             print(f"→ NOT FOUND  [{status}]", file=sys.stderr)
 
-    # ── Write output ──────────────────────────────────────────────
+    # ── Write .bib file ───────────────────────────────────────────
     out_path = args.output or f"reference_{cst_timestamp()}.bib"
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(f"% Generated by gs_batch_download v{__version__}\n")
         f.write(f"% Timestamp (CST/UTC+8): {datetime.now(tz=CST).isoformat()}\n")
         f.write(f"% Total fetched: {len(found)}/{total}\n\n")
-        for key, title, bib, source, snippet in found:
-            block = format_entry(bib, snippet, source, key, args.no_comment)
+        for key, title, bib, source, abstract in found:
+            block = format_entry(bib, abstract, source, key, args.no_comment)
             f.write(block + "\n\n")
 
     # ── Summary ───────────────────────────────────────────────────
